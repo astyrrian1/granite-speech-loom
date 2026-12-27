@@ -553,7 +553,7 @@ toolchain), so no Moonshine latency/WER number is claimed.
   evidence above). `x86:avx2` required.
 - Engine A HTTP path only: finite upload cold encode; no streaming partials.
 
-### 2026-12-27, Granite half-streaming implementation, hrx-system @ ad1e21cf40
+### 2026-12-27, Granite half-streaming implementation @ 22e2a82 (+ docs commit), hrx-system @ ad1e21cf40
 
 Environment: GPU 0 media card (`amdgpu://0`, `amdgpu:gfx11-generic`, W7900,
 PCI `0000:23:00.0`, 204 W cap, shared with desktop and existing media POC
