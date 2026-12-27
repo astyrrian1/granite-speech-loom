@@ -25,6 +25,7 @@ kernel.decl @granite_pool(%tokens: index) launch(%input: buffer, %output: buffer
 kernel.decl @granite_dwconv(%tokens: index) launch(%input: buffer, %weight: buffer, %bn_weight: buffer, %bn_bias: buffer, %bn_mean: buffer, %bn_var: buffer, %output: buffer, %tokens_in: index, %tokens_out: index, %stride: i32)
 kernel.decl @granite_softmax_vocab(%tokens: index) launch(%logits: buffer, %probs: buffer, %tokens: index)
 kernel.decl @granite_ctc_argmax(%tokens: index) launch(%logits: buffer, %output_words: buffer, %tokens: index)
+kernel.decl @test_finalize_marker() launch(%work: buffer, %weight: buffer, %output: buffer)
 
 check.case public @layernorm_small_numeric {
   %x_f = check.file.read.npy path("fixtures/ln_small_input.npy") : tensor<3x8xf32>
@@ -407,5 +408,19 @@ check.case public @ctc_argmax_numeric {
   kernel.launch @test_cast_bf16[%c32768](%l_f, %l, %c32768) : [index](tensor<2x16384xf32>, tensor<2x16384xbf16>, index)
   kernel.launch @granite_ctc_argmax[%tokens](%l, %out, %tokens) : [index](tensor<2x16384xbf16>, tensor<1024xi32>, index)
   check.expect.equal actual(%out) expected(%exp) : tensor<1024xi32>
+  check.return
+}
+
+check.case public @finalize_marker_zero_tokens {
+  %work = check.generate.fill value(0) : tensor<64xi8>
+  %weight = check.generate.fill value(1.0) : tensor<1024xbf16>
+  %out = check.generate.fill value(77) : tensor<8xi32>
+  kernel.launch @test_finalize_marker(%work, %weight, %out) : (tensor<64xi8>, tensor<1024xbf16>, tensor<8xi32>)
+  %count = check.tensor.view %out offset(0) : tensor<8xi32> -> tensor<1xi32>
+  %diagnostic = check.tensor.view %out offset(4) : tensor<8xi32> -> tensor<1xi32>
+  %zero = check.generate.fill value(0) : tensor<1xi32>
+  %one = check.generate.fill value(1) : tensor<1xi32>
+  check.expect.equal actual(%count) expected(%zero) : tensor<1xi32>
+  check.expect.equal actual(%diagnostic) expected(%one) : tensor<1xi32>
   check.return
 }

@@ -82,6 +82,21 @@ inline constexpr long long kWorkPcmBytes = kWorkSamples * 4;
 inline constexpr long long kWorkBytes = kWorkPcmOffset + kWorkPcmBytes;
 
 inline constexpr int kStageEncode = 0;
+inline constexpr int kStageFinalize = 1;
+
+// Half-streaming mode encodes complete encoder attention blocks as audio
+// arrives. The encoder's block-wise relative-position attention uses
+// kContextSize tokens; with 8x downsampling one token spans 1280 samples
+// (8 mel frames of 160 samples), so one full attention block is 128 tokens =
+// 1024 mel frames = 163840 samples (10.24 s). Completing a block during speech
+// lets EOF/finalize encode only the remaining partial block and then collapse
+// the accumulated CTC frames.
+inline constexpr long long kStreamBlockTokens = kContextSize;
+inline constexpr long long kStreamBlockMelFrames = kStreamBlockTokens * 8;
+inline constexpr long long kStreamBlockSamples =
+    kStreamBlockMelFrames * kHopLength;
+inline constexpr long long kStreamBlockWorkBytes =
+    kWorkHeaderBytes + kStreamBlockSamples * 4;
 
 // Shared work header words.
 inline constexpr int kWorkStage = 0;

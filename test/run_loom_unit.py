@@ -2,7 +2,7 @@
 """Build and run the Granite Speech 5.0 470M TurboCTC Loom kernel unit checks.
 
 Usage:
-    python3 test/run_loom_unit.py --device=amdgpu://1
+    python3 test/run_loom_unit.py --device=amdgpu://0
     python3 test/run_loom_unit.py --device=task
     python3 test/run_loom_unit.py --device=task --target=x86:scalar
 
@@ -42,7 +42,7 @@ def run(command, cwd, timeout=1800):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--loom-bin-dir", default=None)
-    parser.add_argument("--device", default="amdgpu://1")
+    parser.add_argument("--device", default="amdgpu://0")
     parser.add_argument("--target", default=None)
     parser.add_argument("--out", default="scratch/loom-test")
     parser.add_argument("--delay", type=float, default=1.0)

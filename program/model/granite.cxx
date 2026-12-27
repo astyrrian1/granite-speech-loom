@@ -27,6 +27,11 @@ static loom::kernel::configuration config_cmd_global() {
   return {{1u, 1u, 1u}, {wg, 1u, 1u}};
 }
 
+static loom::kernel::configuration config_single() {
+  unsigned wg = loom::target::subgroup::size();
+  return {{1u, 1u, 1u}, {wg, 1u, 1u}};
+}
+
 [[loom::kernel(config_tables), loom::symbol("granite_mel_tables")]]
 void granite_mel_tables(loom::type::buffer<float> tables) {
   auto tv = loom::buffer::view<kTablesFloats>(tables, {});
@@ -2229,4 +2234,33 @@ void granite_cmd_ctc_argmax(loom::type::buffer<unsigned char> work,
                             loom::type::buffer<int> output_words) {
   ctc_argmax_body(logits, output_words,
                   loom::index::cast(work_word(work, kWorkSeqT1)));
+}
+
+// Half-streaming finalize stage marker: reports zero new CTC frame tokens so
+// complete() builds the final transcript from accumulated request state. The
+// bound checkpoint parameter keeps the standard weighted recognition stage
+// ABI while doing no model math.
+[[loom::inline]] void finalize_marker_body(
+    loom::type::buffer<unsigned char> work,
+    loom::type::buffer<const BFloat> marker_weight,
+    loom::type::buffer<int> output_words) {
+  (void)work;
+  Index i = grid_index();
+  if (i == Index{0}) {
+    auto ov = loom::buffer::view<loom::type::dynamic>(
+        output_words, loom::type::indices{Index{2}});
+    loom::view::store(0, ov, Index{0});
+    auto wv = loom::buffer::view<loom::type::dynamic>(
+        marker_weight, loom::type::indices{Index{1}});
+    float marker = static_cast<float>(loom::view::load(wv, Index{0}));
+    int marker_word = marker == marker ? 1 : 0;
+    loom::view::store(marker_word, ov, Index{1});
+  }
+}
+
+[[loom::kernel(config_single), loom::symbol("granite_cmd_finalize_marker")]]
+void granite_cmd_finalize_marker(loom::type::buffer<unsigned char> work,
+                                 loom::type::buffer<const BFloat> marker_weight,
+                                 loom::type::buffer<int> output_words) {
+  finalize_marker_body(work, marker_weight, output_words);
 }

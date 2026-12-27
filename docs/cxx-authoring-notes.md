@@ -77,5 +77,32 @@ condition `token >= tok_base` excluded the backward-clamped overlap.
   policy for `x86.scalar.core` for `scalar.subf`/`vector.addf`) - same
   compiler gap accepted for the Qwen3-ASR wave-1 port; `x86:avx2` is the
   validated CPU target.
-- `--sanitizer=access` passes on `amdgpu://1`; task HAL rejects sanitizer
+- `--sanitizer=access` passes on `amdgpu://0` (re-validated with the
+  half-streaming finalize kernel on 2026-12-27; original port run was on
+  `amdgpu://1` under the previous allocation); task HAL rejects sanitizer
   feature flags `0x3` (backend limitation).
+
+## Half-streaming option parsing and finalize stage (2026-12-27)
+
+- C++ cold preparation can import the runtime `json` module with a struct
+  result: `struct JsonMembersValue { Bytes records; int type; long long
+  count; }; [[loom::import("json")]] JsonMembersValue members(ConstBytes);`
+  records are five little-endian i64 fields per member (key offset/length,
+  value offset/length, type: 2=object, 4=true, 5=false). This rejected
+  unknown options and parsed `half_streaming` in `prepare.cxx` without
+  changing committed `.cxx` card inputs.
+- A weighted recognition stage with the standard 6-buffer command signature
+  (`parameters, work, requests, conditioning, streams, output`) must have
+  `fixed_buffer_count == 1` to pass `model.c` layout validation, so the tiny
+  `granite_finalize` stage binds one existing checkpoint view
+  (`encoder.out.bias` shape `[16384]` BF16 — must match the encode stage's
+  exact shape/offset or the parameter owner rejects the shared root) while its
+  kernel only writes a zero token-count marker. `prepare` must declare that
+  parameter binding for the finalize stage.
+- `prepare_batch`/`generate` stage validation must accept both stage tags
+  (0 encode, 1 finalize) and look up the per-stage tag from the `tags` buffer
+  at `stage * 8` rather than hardcoding tag 0.
+- Unit-testing a zero-workload kernel (`config_single()` fixed grid) requires
+  a `kernel.decl @name() launch(...)` declaration with empty workload list;
+  the test wrapper shares the production `finalize_marker_body` helper rather
+  than duplicating math.

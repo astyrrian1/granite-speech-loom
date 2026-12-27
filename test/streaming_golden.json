@@ -1,0 +1,56 @@
+{
+  "description": "Half-streaming golden expectations for test/streaming_asr.py --suite. Fixture audio lives in workspace scratch/audio (not committed); references mirror test/bench_cases.json. Short/med clips fit one 128-token encoder block (10.24 s) and match the cold transcript exactly; longer clips encode complete blocks as audio arrives and match the cold WER on the fixture set while differing only in a near-tie filler word. WER checks are target-portable across BF16 CPU/GPU near-tie punctuation/filler choices.",
+  "fixtures": {
+    "short_1s": {
+      "exact": "Mm-hmm.",
+      "chunk_frames": [160, 320, 8000]
+    },
+    "med_8s": {
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music.",
+      "word_wer_max": 0.1001,
+      "chunk_frames": [160, 317, 1600]
+    },
+    "asr_en": {
+      "wav": "scratch/audio/asr_en_16k_ref.wav",
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music didn't do overly well. But he did very well when he started writing for other people.",
+      "word_wer_max": 0.0500,
+      "chunk_frames": [160, 317, 1600]
+    },
+    "long_20s": {
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music didn't do overly well. But he did very well when he started writing for other people.",
+      "word_wer_max": 0.0500,
+      "chunk_frames": [160, 317, 1600]
+    }
+  },
+  "partial_windows": [
+    {
+      "name": "silence_100_frames",
+      "silence_frames": 100,
+      "chunk_frames": 160,
+      "exact": ""
+    },
+    {
+      "name": "silence_960_frames",
+      "silence_frames": 960,
+      "chunk_frames": 160,
+      "exact": ""
+    },
+    {
+      "name": "block_exact",
+      "slice_frames": 163840,
+      "chunk_frames": 320
+    },
+    {
+      "name": "block_tiny_tail",
+      "slice_frames": 164340,
+      "chunk_frames": 160,
+      "same_as_partial": "block_exact"
+    },
+    {
+      "name": "block_plus_min_tail",
+      "slice_frames": 164960,
+      "chunk_frames": 317,
+      "same_as_partial": "block_exact"
+    }
+  ]
+}

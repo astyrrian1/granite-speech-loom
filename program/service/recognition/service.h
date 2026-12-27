@@ -24,7 +24,11 @@ using ConstBytes = loom::type::buffer<const unsigned char>;
 
 inline constexpr long long kStateHeaderWords = 64;
 inline constexpr long long kStateHeaderBytes = kStateHeaderWords * 4;
-inline constexpr long long kStateBytes = kStateHeaderBytes;
+// Accumulated greedy CTC frame ids for half-streaming mode (one i32 per
+// encoder frame, blank token 0 included; collapse happens only at finalize).
+inline constexpr long long kStateTokensOffset = kStateHeaderBytes;
+inline constexpr long long kStateBytes =
+    kStateTokensOffset + kMaxOutputTokens * 4;
 
 enum StateWord {
   kStatePhase = 0,
@@ -39,11 +43,22 @@ enum StateWord {
   kStateRevision = 9,
   kStateTotalFrames = 10,
   kStatePendingConsumed = 11,
+  kStateMode = 12,
+  kStateFinalizeStage = 13,
+  kStateTokensWritten = 14,
+  kStatePendingStage = 15,
+  kStatePendingFinal = 16,
+  kStateEofSeen = 17,
 };
 
 enum RequestPhase {
   kPhaseWaitEncode = 0,
   kPhaseComplete = 1,
+};
+
+enum RequestMode {
+  kModeCold = 0,
+  kModeHalfStreaming = 1,
 };
 
 // --- Model state layout ---------------------------------------------------

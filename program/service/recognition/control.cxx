@@ -261,8 +261,9 @@ static void state_set(Bytes state, int word, int value) {
 
 // --- Final transcript event ---------------------------------------------
 
-static CompleteValue build_event(Bytes state, ConstBytes feedback) {
-  int token_count = read_i32(feedback, 0);
+static CompleteValue build_event_tokens(Bytes state, ConstBytes tokens,
+                                        long long ids_offset,
+                                        long long token_count) {
   check_valid(token_count >= 0 && token_count <= kMaxOutputTokens,
               loom::buffer::constant(
                   "Granite Speech CTC frame count exceeds output bounds"));
@@ -274,7 +275,7 @@ static CompleteValue build_event(Bytes state, ConstBytes feedback) {
   long long collapsed_count = 0;
   int last = -1;
   for (long long i = 0; i < token_count; i = i + 1) {
-    int tok = read_i32(feedback, 4 + i * 4);
+    int tok = read_i32(tokens, ids_offset + i * 4);
     check_valid(tok >= 0 && tok < kVocabSize,
                 loom::buffer::constant(
                     "Granite Speech produced token outside vocabulary"));
@@ -339,6 +340,19 @@ static CompleteValue build_event(Bytes state, ConstBytes feedback) {
   return {0, packet, packet_len, 1};
 }
 
+static CompleteValue build_event(Bytes state, ConstBytes feedback) {
+  int token_count = read_i32(feedback, 0);
+  return build_event_tokens(state, feedback, 4,
+                            static_cast<long long>(token_count));
+}
+
+static CompleteValue build_event_from_state(Bytes state) {
+  int token_count = state_get(state, kStateTokensWritten);
+  ConstBytes state_const = as_const(state);
+  return build_event_tokens(state, state_const, kStateTokensOffset,
+                            static_cast<long long>(token_count));
+}
+
 // --- Request preparation -------------------------------------------------
 
 [[loom::symbol("recognition_prepare_request_v1")]]
@@ -369,8 +383,17 @@ RequestValue recognition_prepare_request_v1(Bytes model, Bytes language,
                   "Portuguese, Italian, Japanese language hints only"));
 
   Bytes state = alloc_bytes(kStateBytes);
+  int mode = read_i32(as_const(model), 2 * 4);
+  check_valid(mode == static_cast<int>(kModeCold) ||
+                  mode == static_cast<int>(kModeHalfStreaming),
+              loom::buffer::constant(
+                  "Granite Speech preparation mode is invalid"));
   state_set(state, kStatePhase, static_cast<int>(kPhaseWaitEncode));
   state_set(state, kStateStage, read_i32(as_const(model), 0 * 4));
+  state_set(state, kStateFinalizeStage, read_i32(as_const(model), 1 * 4));
+  state_set(state, kStateMode, mode);
+  state_set(state, kStateTokensWritten, 0);
+  state_set(state, kStateRevision, 0);
   Bytes payload = alloc_bytes(0);
   return {state, payload};
 }
@@ -381,34 +404,152 @@ RequestValue recognition_prepare_request_v1(Bytes model, Bytes language,
 WorkValue recognition_prepare_work_v1(Bytes model, Bytes state, Bytes pcm,
                                       long long position, int eof) {
   (void)model;
-  (void)position;
   int phase = state_get(state, kStatePhase);
   if (phase != static_cast<int>(kPhaseWaitEncode)) {
     return {alloc_bytes(0), 0, 0};
   }
+  int mode = state_get(state, kStateMode);
   long long pcm_bytes = byte_length(as_const(pcm));
+  check_valid(pcm_bytes >= 0 && (pcm_bytes % 4) == 0,
+              loom::buffer::constant(
+                  "Granite Speech PCM snapshot is not frame aligned"));
   long long frames = pcm_bytes / 4;
-  // Full-context v0 buffers until EOF or the 30 s capacity, then commits one
-  // encode pass. Packet boundaries never pad or finalize.
-  if (eof == 0 && frames < kWorkSamples) {
-    return {alloc_bytes(0), 0, 0};
+
+  if (mode == static_cast<int>(kModeCold)) {
+    // Full-context cold path: buffers until EOF or the 30 s capacity, then
+    // commits one encode pass. Packet boundaries never pad or finalize.
+    if (eof == 0 && frames < kWorkSamples) {
+      return {alloc_bytes(0), 0, 0};
+    }
+    check_valid(frames >= 0 && frames <= kWorkSamples,
+                loom::buffer::constant(
+                    "Granite Speech input exceeds 30 seconds"));
+    loom::assume(loom::predicate::range(frames, 0, kWorkSamples));
+    long long eff = frames < kMinSamples ? kMinSamples : frames;
+    long long mel_frames = eff / kHopLength;
+    long long padded = ((mel_frames + 1) / 2) * 2;
+    long long seq_t = padded / 2;
+    long long seq_t0 = seq_t / 2;
+    long long seq_t1 = seq_t0 / 2;
+    long long kernel_frames = frames > 0 ? frames : 0;
+    long long work_size = kWorkHeaderBytes + kernel_frames * 4;
+    Bytes work = alloc_bytes(work_size);
+    int stage = state_get(state, kStateStage);
+    put_i32(work, kWorkStage * 4, stage);
+    put_i32(work, kWorkSamplesWord * 4, static_cast<int>(frames));
+    put_i32(work, kWorkEffSamples * 4, static_cast<int>(eff));
+    put_i32(work, kWorkMelFrames * 4, static_cast<int>(mel_frames));
+    put_i32(work, kWorkPaddedMel * 4, static_cast<int>(padded));
+    put_i32(work, kWorkSeqT * 4, static_cast<int>(seq_t));
+    put_i32(work, kWorkSeqT0 * 4, static_cast<int>(seq_t0));
+    put_i32(work, kWorkSeqT1 * 4, static_cast<int>(seq_t1));
+    if (pcm_bytes > 0) {
+      copy_into(work, kWorkPcmOffset, as_const(pcm), 0, pcm_bytes);
+    }
+    state_set(state, kStateSampleCount, static_cast<int>(frames));
+    state_set(state, kStateEffSamples, static_cast<int>(eff));
+    state_set(state, kStateMelFrames, static_cast<int>(mel_frames));
+    state_set(state, kStatePaddedMel, static_cast<int>(padded));
+    state_set(state, kStateSeqT, static_cast<int>(seq_t));
+    state_set(state, kStateSeqT0, static_cast<int>(seq_t0));
+    state_set(state, kStateSeqT1, static_cast<int>(seq_t1));
+    state_set(state, kStateTotalFrames, static_cast<int>(frames));
+    state_set(state, kStatePendingConsumed, static_cast<int>(frames));
+    return {work, 1, kStageEncode};
   }
-  check_valid(frames >= 0 && frames <= kWorkSamples,
+
+  // Half-streaming mode. Host input windows are aligned to complete encoder
+  // attention blocks (kStreamBlockSamples); packets accumulate in the bounded
+  // input ring until a full block is present, then that block is encoded and
+  // acknowledged immediately. EOF encodes the final partial block (if it
+  // contributes any CTC frame) or drains with the finalize stage.
+  check_valid(position >= 0 && position <= kMaxSamples,
+              loom::buffer::constant(
+                  "Granite Speech streaming position exceeds 30 seconds"));
+  check_valid(frames >= 0 && frames <= kStreamBlockSamples,
+              loom::buffer::constant(
+                  "Granite Speech streaming input window exceeds one block"));
+  check_valid((position % kStreamBlockSamples) == 0,
+              loom::buffer::constant(
+                  "Granite Speech streaming input position is not block "
+                  "aligned"));
+  long long total = position + frames;
+  check_valid(total <= kMaxSamples,
               loom::buffer::constant(
                   "Granite Speech input exceeds 30 seconds"));
-  loom::assume(loom::predicate::range(frames, 0, kWorkSamples));
-  long long eff = frames < kMinSamples ? kMinSamples : frames;
+  int eof_flag = eof != 0 ? 1 : 0;
+  if (eof_flag == 0 && frames < kStreamBlockSamples) {
+    return {alloc_bytes(0), 0, 0};
+  }
+  if (eof_flag) {
+    state_set(state, kStateEofSeen, 1);
+  }
+  long long tokens_written =
+      static_cast<long long>(state_get(state, kStateTokensWritten));
+  check_valid(tokens_written >= 0 && tokens_written <= kMaxOutputTokens,
+              loom::buffer::constant(
+                  "Granite Speech streaming frame state is invalid"));
+  int pending_final = 0;
+  int pending_stage = state_get(state, kStateStage);
+  long long frames_to_encode = frames;
+  if (!eof_flag) {
+    // Ring is full with exactly one complete attention block.
+    check_valid(frames == kStreamBlockSamples,
+                loom::buffer::constant(
+                    "Granite Speech streaming block extent is invalid"));
+    check_valid(tokens_written + kStreamBlockTokens <= kMaxOutputTokens,
+                loom::buffer::constant(
+                    "Granite Speech streaming frame capacity exceeded"));
+  } else {
+    pending_final = 1;
+    long long eff_total = total < kMinSamples ? kMinSamples : total;
+    long long mel_total = eff_total / kHopLength;
+    long long padded_total = ((mel_total + 1) / 2) * 2;
+    long long seq_total = padded_total / 2;
+    long long seq0_total = seq_total / 2;
+    long long seq1_total = seq0_total / 2;
+    long long remaining = seq1_total - tokens_written;
+    check_valid(remaining >= 0 && remaining <= kMaxOutputTokens,
+                loom::buffer::constant(
+                    "Granite Speech streaming frame count exceeds context"));
+    if (remaining == 0) {
+      // The trailing samples do not contribute a new CTC frame (for example
+      // an exact block boundary or a sub-70 ms tail). Drain input through the
+      // finalize stage without running the encoder again.
+      int finalize_stage = state_get(state, kStateFinalizeStage);
+      Bytes work = alloc_bytes(kWorkHeaderBytes);
+      put_i32(work, kWorkStage * 4, finalize_stage);
+      state_set(state, kStateTotalFrames, static_cast<int>(total));
+      state_set(state, kStatePendingConsumed, static_cast<int>(frames));
+      state_set(state, kStatePendingStage, finalize_stage);
+      state_set(state, kStatePendingFinal, 1);
+      return {work, 1, kStageFinalize};
+    }
+    // Natural chunk geometry must produce exactly the remaining frames of the
+    // cold full-context frame count so CTC collapse sees the same frame grid.
+    long long eff_chunk = frames < kMinSamples ? kMinSamples : frames;
+    long long mel_chunk = eff_chunk / kHopLength;
+    long long padded_chunk = ((mel_chunk + 1) / 2) * 2;
+    long long seq_t_chunk = padded_chunk / 2;
+    long long seq0_chunk = seq_t_chunk / 2;
+    long long seq1_chunk = seq0_chunk / 2;
+    check_valid(seq1_chunk == remaining,
+                loom::buffer::constant(
+                    "Granite Speech streaming tail frame count mismatch"));
+  }
+  long long eff = frames_to_encode < kMinSamples ? kMinSamples
+                                                  : frames_to_encode;
   long long mel_frames = eff / kHopLength;
   long long padded = ((mel_frames + 1) / 2) * 2;
   long long seq_t = padded / 2;
   long long seq_t0 = seq_t / 2;
   long long seq_t1 = seq_t0 / 2;
-  long long kernel_frames = frames > 0 ? frames : 0;
+  long long kernel_frames = frames_to_encode > 0 ? frames_to_encode : 0;
   long long work_size = kWorkHeaderBytes + kernel_frames * 4;
   Bytes work = alloc_bytes(work_size);
-  int stage = state_get(state, kStateStage);
-  put_i32(work, kWorkStage * 4, stage);
-  put_i32(work, kWorkSamplesWord * 4, static_cast<int>(frames));
+  pending_stage = state_get(state, kStateStage);
+  put_i32(work, kWorkStage * 4, pending_stage);
+  put_i32(work, kWorkSamplesWord * 4, static_cast<int>(frames_to_encode));
   put_i32(work, kWorkEffSamples * 4, static_cast<int>(eff));
   put_i32(work, kWorkMelFrames * 4, static_cast<int>(mel_frames));
   put_i32(work, kWorkPaddedMel * 4, static_cast<int>(padded));
@@ -416,17 +557,22 @@ WorkValue recognition_prepare_work_v1(Bytes model, Bytes state, Bytes pcm,
   put_i32(work, kWorkSeqT0 * 4, static_cast<int>(seq_t0));
   put_i32(work, kWorkSeqT1 * 4, static_cast<int>(seq_t1));
   if (pcm_bytes > 0) {
+    check_valid(frames_to_encode == frames,
+                loom::buffer::constant(
+                    "Granite Speech streaming encode extent mismatch"));
     copy_into(work, kWorkPcmOffset, as_const(pcm), 0, pcm_bytes);
   }
-  state_set(state, kStateSampleCount, static_cast<int>(frames));
+  state_set(state, kStateSampleCount, static_cast<int>(frames_to_encode));
   state_set(state, kStateEffSamples, static_cast<int>(eff));
   state_set(state, kStateMelFrames, static_cast<int>(mel_frames));
   state_set(state, kStatePaddedMel, static_cast<int>(padded));
   state_set(state, kStateSeqT, static_cast<int>(seq_t));
   state_set(state, kStateSeqT0, static_cast<int>(seq_t0));
   state_set(state, kStateSeqT1, static_cast<int>(seq_t1));
-  state_set(state, kStateTotalFrames, static_cast<int>(frames));
+  state_set(state, kStateTotalFrames, static_cast<int>(total));
   state_set(state, kStatePendingConsumed, static_cast<int>(frames));
+  state_set(state, kStatePendingStage, pending_stage);
+  state_set(state, kStatePendingFinal, pending_final);
   return {work, 1, kStageEncode};
 }
 
@@ -455,11 +601,17 @@ BatchValue recognition_prepare_batch_v1(Bytes model, Bytes tags, Bytes ranges,
   loom::assume(loom::predicate::range(source_length, kWorkHeaderBytes,
                                       9223372036854775807LL));
   int stage = read_i32(as_const(packed), source_offset + kWorkStage * 4);
-  check_valid(stage == static_cast<int>(kStageEncode),
+  check_valid(stage == static_cast<int>(kStageEncode) ||
+                  stage == static_cast<int>(kStageFinalize),
               loom::buffer::constant(
                   "Granite Speech packed work stage is invalid"));
-  long long tag = read_i64(as_const(tags), 0);
-  check_valid(tag == static_cast<long long>(kStageEncode),
+  check_valid(byte_length(as_const(tags)) >=
+                  static_cast<long long>(stage + 1) * 8,
+              loom::buffer::constant(
+                  "Granite Speech packed work stage tags are truncated"));
+  long long tag =
+      read_i64(as_const(tags), static_cast<long long>(stage) * 8);
+  check_valid(tag == static_cast<long long>(stage),
               loom::buffer::constant(
                   "Granite Speech packed work stage tag mismatch"));
   Bytes payload = copy_range(as_const(packed), source_offset, source_length);
@@ -475,7 +627,8 @@ void recognition_generate_v1(Bytes plan, HalBufferPtr work,
                              HalBufferPtr requests, HalBufferPtr conditioning,
                              HalBufferPtr streams, HalBufferPtr output) {
   int stage = read_i32(as_const(plan), 0);
-  check_valid(stage == static_cast<int>(kStageEncode),
+  check_valid(stage == static_cast<int>(kStageEncode) ||
+                  stage == static_cast<int>(kStageFinalize),
               loom::buffer::constant(
                   "Granite Speech generated stage index is invalid"));
   long long executed =
@@ -494,17 +647,65 @@ CompleteValue recognition_complete_v1(Bytes model, Bytes state, Bytes plan,
   (void)plan;
   (void)ordinal;
   int phase = state_get(state, kStatePhase);
+  int mode = state_get(state, kStateMode);
   Bytes empty = alloc_bytes(0);
+  if (phase != static_cast<int>(kPhaseWaitEncode)) {
+    return {0, empty, 0, 0};
+  }
+  long long consumed = static_cast<long long>(
+      state_get(state, kStatePendingConsumed));
+  state_set(state, kStatePendingConsumed, 0);
 
-  if (phase == static_cast<int>(kPhaseWaitEncode)) {
-    long long consumed = static_cast<long long>(
-        state_get(state, kStatePendingConsumed));
-    state_set(state, kStatePendingConsumed, 0);
+  if (mode == static_cast<int>(kModeCold)) {
     state_set(state, kStatePhase, static_cast<int>(kPhaseComplete));
     CompleteValue value = build_event(state, as_const(feedback));
     value.consumed = consumed;
     return value;
   }
 
-  return {0, empty, 0, 0};
+  int pending_stage = state_get(state, kStatePendingStage);
+  int pending_final = state_get(state, kStatePendingFinal);
+  int encode_stage = state_get(state, kStateStage);
+  state_set(state, kStatePendingFinal, 0);
+  if (pending_stage == encode_stage) {
+    int token_count = read_i32(as_const(feedback), 0);
+    check_valid(token_count >= 0 && token_count <= kMaxOutputTokens,
+                loom::buffer::constant(
+                    "Granite Speech streamed CTC frame count exceeds bounds"));
+    loom::assume(loom::predicate::range(token_count, 0, kMaxOutputTokens));
+    int written = state_get(state, kStateTokensWritten);
+    check_valid(written >= 0 &&
+                    static_cast<long long>(written) +
+                            static_cast<long long>(token_count) <=
+                        kMaxOutputTokens,
+                loom::buffer::constant(
+                    "Granite Speech streamed frame capacity exceeded"));
+    loom::assume(loom::predicate::range(
+        written, 0, static_cast<int>(kMaxOutputTokens)));
+    for (int i = 0; i < token_count; i = i + 1) {
+      int tok = read_i32(as_const(feedback), 4 + static_cast<long long>(i) * 4);
+      check_valid(tok >= 0 && tok < kVocabSize,
+                  loom::buffer::constant(
+                      "Granite Speech produced token outside vocabulary"));
+      put_i32(state,
+              kStateTokensOffset +
+                  static_cast<long long>(written + i) * 4,
+              tok);
+    }
+    state_set(state, kStateTokensWritten, written + token_count);
+  } else {
+    // The finalize stage emits no frame tokens; its marker kernel writes zero
+    // and the accumulated transcript frames stay in request state.
+    int marker = read_i32(as_const(feedback), 0);
+    check_valid(marker == 0,
+                loom::buffer::constant(
+                    "Granite Speech finalize stage marker is invalid"));
+  }
+  if (pending_final != 0) {
+    state_set(state, kStatePhase, static_cast<int>(kPhaseComplete));
+    CompleteValue value = build_event_from_state(state);
+    value.consumed = consumed;
+    return value;
+  }
+  return {consumed, empty, 0, 0};
 }

@@ -210,14 +210,70 @@ against the pinned checkpoint and the upstream `transformers`
   BatchNorm statistics and F32 LayerNorm/softmax/accumulations as noted); no
   quantization in v0. Reference kernels and fixtures are kept for
   differential checks.
-- v0 service semantics: recognition ABI 1 continuing normalized F32 PCM +
-  explicit EOF. The source accepts PCM in bounded snapshots and buffers it
-  until EOF, then performs one full-context cold encode + CTC argmax at
-  utterance commit. No partial transcripts are emitted (single finalized
-  transcript segment revision 1 at completion). The source is written
-  against the continuing-input contract (explicit EOF, sample clock, bounded
-  work packet) so cached-prefix/streaming experiments can reuse the package
-  later, but encoder state is not cached across offers in v0.
+- Cold service semantics (`default`/`cpu` presets): recognition ABI 1
+  continuing normalized F32 PCM + explicit EOF. The source accepts PCM in
+  bounded snapshots and buffers it until EOF, then performs one full-context
+  cold encode + CTC argmax at utterance commit. No partial transcripts are
+  emitted (single finalized transcript segment revision 1 at completion). This
+  path is unchanged by the half-streaming mode.
+
+### Half-streaming mode (2026-12-27, `sw-aw7.5`)
+
+- Enabled by the source-owned preparation option `half_streaming: true`
+  (`streaming` and `streaming_cpu` presets; `default`/`cpu` pass `{}`). Cold
+  preparation declares two stages: stage 0 `granite_encode` (weighted front end
+  + 16-layer conformer + self-conditioned CTC + tied head argmax, unchanged)
+  and stage 1 `granite_finalize` (tiny marker kernel bound to
+  `encoder.out.bias`, writes token count 0; used only to drain EOF when the
+  tail adds no CTC frame). Registration compiles 2 commands / 44 kernels.
+- Geometry: encoder block attention context is 128 output tokens; after 8x
+  downsampling one token spans 1280 samples (8 mel frames x 160 samples), so
+  one attention block is 128 tokens = 1024 mel frames = 163,840 samples
+  (10.24 s). Streaming preset sets the host input snapshot window/credit to
+  `input_frames = kStreamBlockSamples = 163840` (0.64 MiB PCM ring) while
+  `frame_limit` stays 480,000 (30 s). Host snapshots are block-aligned
+  (`position % 163840 == 0`); full windows are encoded and acknowledged as
+  `consumed=163840`, `complete=0`, no event.
+- Source-owned state: request state is resized to 64 header words + 375 cached
+  CTC frame ids (i32 each; blank 0 included) = 1,756 B. Header keeps existing
+  cold fields plus mode, finalize stage index, tokens written, pending
+  stage/final flags. `complete` copies each block's greedy frame ids from
+  feedback into the request-owned array; at EOF it concatenates all cached
+  ids in stream order and runs one greedy CTC collapse + tokenizer decode
+  (`build_event_tokens`) into a single finalized transcript event revision 1
+  covering `[0, total_samples)`. Every block also validates vocabulary range,
+  frame capacity and tail frame-count accounting (`guard`).
+- Frame accounting: splitting at 163,840-sample boundaries is additive for the
+  cold frame-count formula: for N = 128*1280*k + R, `T1(N) = 128k + T1(R)` for
+  R >= 1120, and R < 1120 contributes 0 frames once k > 0 (or 1 frame from the
+  70 ms zero-padded minimum when k = 0). At EOF `prepare_work` computes the
+  cold total `T1` for `position + frames`, subtracts `tokens_written`:
+  - `remaining == 0` (exact block multiple, or sub-70 ms tail after a block):
+    offer stage 1 `granite_finalize` with header-only work; `complete` emits
+    the finalized transcript and consumes the offered tail frames (possibly 0).
+  - `remaining > 0`: encode the tail snapshot as an independent chunk with
+    `eff=max(frames,1120)`; asserted natural `T1 == remaining`; `complete`
+    appends its frame ids and emits the final event (consuming all offered
+    frames).
+- Architecture limits: the encoder is block-wise bidirectional attention
+  (128 tokens) with depthwise conv kernel 7 across layers (cross-layer conv
+  coupling crosses block boundaries), and log-mel global maximum normalization
+  spans the clip. Exact incremental recomputation inside a partial attention
+  block or across block halos is therefore impossible without future audio.
+  For clips <= 10.24 s (single block), streaming mode buffers to EOF and runs
+  the identical single full-context encode as cold, yielding bit-identical
+  transcripts. For > 10.24 s, complete blocks are encoded independently with
+  zero-padded conv edges and per-block normalization. Measured with the HF
+  reference: block size 128 tokens preserves fixture WER; 64/32/16-token
+  blocks degrade transcripts severely (extra boundary words), so only
+  128-token blocks are offered. Fixture outputs differ from cold only in
+  near-tie filler/punctuation on > 10.24 s audio (e.g. `mhm Oh,` vs `Oh,`);
+  WER is unchanged on the four-case set.
+- Latency model: finalize at commit processes only the trailing partial block
+  (<= 10.24 s), so theoretical commit-final compute fraction is `(-N mod
+  10.24 s)/N`: 20 s -> 9.76 s tail (~2.05x less encode), 15.05 s -> 4.81 s
+  tail (~3.1x), 30 s -> 9.52 s tail (~3.15x); actual measured ratios are in
+  the validation record below. No partial captions are emitted.
 
 ## Package architecture
 
@@ -234,18 +290,23 @@ against the pinned checkpoint and the upstream `transformers`
     conv/BatchNorm/SiLU conv module, subsampling pool), self-conditioned CTC
     injection, CTC head softmax/argmax, and command-specific wrappers reading
     the work header (separate sequence-length selectors for `T`, `T0`, `T1`).
-  - `commands.cxx`: single `granite_encode` command program: front end ->
-    input projection -> 16 unrolled layers -> mid-layer self-conditioning ->
-    CTC argmax into the bounded output token packet.
+  - `commands.cxx`: `granite_encode` command program (front end -> input
+    projection -> 16 unrolled layers -> mid-layer self-conditioning -> CTC
+    argmax into bounded output packet) and `granite_finalize` marker command
+    program for the streaming EOF-drain stage.
   - `weights.loom`: identity `prepare_weight` policy (canonical checkpoint
     tensors load directly, including F32 BatchNorm tensors).
-- `program/service/recognition/`: `prepare.cxx` (one stage, weight policy
-  binding, geometry/output/feedback/event limits) and `control.cxx` (ABI 1
-  validation, PCM buffering, work header packing, batch plan, completion,
-  CTC collapse + tokenizer decode, finalized transcript event).
-- `test/`: `loom/` kernel unit checks + fixtures, dual-target runner,
-  isolated kernel benchmark runner, stdlib-only `smoke_asr.py`,
-  `asr_boundary.py`, `bench_asr.py`.
+- `program/service/recognition/`: `prepare.cxx` (two stages, option JSON
+  parsing via `json.members`, weight policy binding, geometry/output/
+  feedback/event limits, mode flag in `model_state`) and `control.cxx` (ABI 1
+  validation, cold buffering or half-streaming block scheduling/frame cache,
+  work header packing, stage plan, completion, CTC collapse + tokenizer
+  decode, finalized transcript event).
+- `test/`: `loom/` kernel unit checks + fixtures (including
+  `finalize_marker_zero_tokens`), dual-target runner, isolated kernel
+  benchmark runner, stdlib-only `smoke_asr.py`, `asr_boundary.py`,
+  `bench_asr.py`, and `streaming_asr.py` + `streaming_golden.json`
+  (`loom.stream.v1` WebSocket suite/measurement for the streaming presets).
 - `tools/verify_checkpoint.py`: local snapshot file sizes/hashes verifier.
 
 ## Validation record
@@ -492,13 +553,113 @@ toolchain), so no Moonshine latency/WER number is claimed.
   evidence above). `x86:avx2` required.
 - Engine A HTTP path only: finite upload cold encode; no streaming partials.
 
+### 2026-12-27, Granite half-streaming implementation, hrx-system @ ad1e21cf40
+
+Environment: GPU 0 media card (`amdgpu://0`, `amdgpu:gfx11-generic`, W7900,
+PCI `0000:23:00.0`, 204 W cap, shared with desktop and existing media POC
+`loom-serve` processes; **no `gpu-lock`**, GPU 1/qwen4-loom untouched; MOTD
+revision `a23197d0ac6b18d289e8b0e964e8da929bb53af1c9f67bbdeddf9119c4e599ac`
+read, already acknowledged by lead) and AMD Ryzen Threadripper 3970X CPU
+(`--device=task`, `x86:avx2`, shared with other agents during timing).
+Tools: `/home/stella/workspace/venvs/hrx-serve/bin` (loom-serve / unit / bench),
+`loom-serve-voice` reference WS host (`bazel-bin/src/loom-serve-voice`) loaded
+with a git-ignored `.tmp/stream_card` whose programs are `loom-import-cxx`
+outputs of the committed `.cxx` sources plus `weights.loom`/checkpoint/
+tokenizer symlinks (the existing host binary lacks the C++ importer).
+
+- Targets/compile: `loom-serve` registration compiled 2 commands / 44 kernels
+  with **0 warnings / 0 errors** on both `amdgpu:gfx11-generic` (GPU 0) and
+  `x86:avx2` (task), `preparation_duration_ns` ~0.88 s CPU / ~0.60-0.9 s GPU.
+  `vm:core` control programs imported cleanly via `loom-import-cxx` (same two
+  entry roots). New kernel `granite_cmd_finalize_marker` covered by
+  `finalize_marker_zero_tokens`.
+- Kernel unit suite: `frontend_test.loom` 2 cases + `encoder_kernels_test.loom`
+  15 cases pass on `--device=task` (`x86:avx2`) and `--device=amdgpu://0`
+  (`amdgpu:gfx11-generic`); `--sanitizer=access` passes both suites on
+  `amdgpu://0` (task HAL still rejects sanitizer flags `0x3`). New
+  `finalize_marker_zero_tokens` checks output word 0 = 0 tokens and diagnostic
+  word = 1 from the bound weight.
+- Cold path unchanged: `smoke_asr.py` and `asr_boundary.py` pass on GPU 0
+  `--preset=default` and CPU `--preset=cpu` (empty/1 s silence/480000 frames/
+  480001 HTTP 400/health/disconnect). GPU 0 cold `bench_asr.py --warm-repeats 5`
+  (204 W cap, shared GPU): short cold 11.26 / warm p50 8.24 p95 8.49 ms
+  (RTF 0.0082, WER 0), med 13.76 / 13.87 / 14.28 ms (0.0017, 0.1000), asr_en
+  29.11 / 28.78 / 28.91 ms (0.0019, 0.0278), long_20s 24.07 / 23.88 / 24.49 ms
+  (0.0012, 0.0278). CPU cold `--warm-repeats 1`: short 172.2 ms (0.172,
+  0.0000), med 1407.4 ms (0.176, 0.1000), asr_en 2630.1 ms (0.175, 0.0278),
+  long_20s 3520.8 ms (0.176, 0.0278) — matches prior validation record.
+  Streaming presets also pass `smoke_asr.py` and `asr_boundary.py` on GPU 0
+  (`--preset=streaming`) and CPU (`--preset=streaming_cpu`).
+- Half-streaming conformance/golden suite (`test/streaming_asr.py --suite`
+  against `loom-serve-voice` WS on GPU 0 `streaming` and CPU `streaming_cpu`;
+  all checks pass both targets):
+  - fixtures `short_1s` (chunks 160/320/8000; exact `Mm-hmm.`), `med_8s`
+    (chunks 160/317/1600; WER 0.1000, single-block identical to cold),
+    `asr_en` 15.05 s (chunks 160/317/1600; WER 0.0278), `long_20s` (chunks
+    160/317/1600; WER 0.0278): chunk-boundary invariant and final event
+    `final=true`, revision 1, segment 0, `begin=0`, `end=total frames`;
+  - partial windows: 100-frame and 960-frame silence -> empty transcript with
+    exact end frames; exact 163,840-frame block EOF (block encoded while
+    streaming, 0-frame EOF drained by finalize stage); 164,340-frame
+    (block + 500 < 70 ms tail) finalize stage consumes tail, same transcript;
+    164,960-frame (block + 1120-frame minimum tail) adds 1 frame, same
+    transcript; all complete;
+  - guards: malformed JSON and unknown model rejected with `invalid_message` /
+    `model_not_found` before native admission, next stream succeeds; HTTP
+    480,001-frame rejection and disconnect health covered by `asr_boundary.py`
+    on streaming presets;
+  - reset/no cross-stream leakage: sequential `short -> med -> asr -> short2`
+    with different chunk sizes on the single resident row all match their
+    golden outputs; empty-stream EOF -> empty; cancel mid-stream -> `cancelled`.
+  - `loom-serve-voice` host caveat observed: cancel/error after native
+    admission leaves the single resident slot busy in that reference binary
+    (no idle session advances the service); valid completed streams reuse it
+    normally, and `loom-serve` cancel/disconnect boundary passes.
+- Half-streaming commit-finalize measurements (WebSocket host,
+  `test/streaming_asr.py --measure --chunk-frames 320`, PCM16):
+  - GPU 0 W7900 (204 W cap, shared GPU; 5 warm unpaced runs, block encode =
+    last block frame sent -> credit return; commit-final = `input.eof` sent ->
+    final transcript/completed): `long_20s` block encode 15.8-19.0 ms (median
+    ~17.9), commit-final 16.5-19.2 ms (median ~17.1) vs cold 37.1-40.6 ms
+    (~38.7) => ~2.2x faster final; `asr_en` block 16.4-18.1 ms (~17.1),
+    commit-final 11.4-14.0 ms (~11.6) vs cold 27.4-29.4 ms (~27.9) => ~2.4x;
+    `med_8s` single block same path as cold (~15 ms cold, WER same). Realtime
+    20 ms-paced 20 s stream: block encode 18.3 ms after the 10.24 s boundary
+    (hidden behind speech), commit-final 20.6 ms after EOF, wall 20,001 ms.
+  - CPU Threadripper 3970X (shared; unpaced runs): `long_20s` block encode
+    ~1.80 s; commit-final 1.72 s vs cold 4.40-4.54 s (~2.6x); `asr_en`
+    commit-final 0.83-0.98 s vs cold 3.35-3.38 s (~3.5x); `med_8s` single
+    block commit-final ~1.39-1.40 s (same as cold HTTP warm ~1.41 s; one cold
+    WS run under load measured 1.84-1.89 s); realtime-paced 20 s stream: block
+    encode 1.80 s hidden after 10.24 s boundary, commit-final 1.73 s after EOF,
+    wall 21.7 s. Unpaced compute RTF remains ~0.175-0.18 CPU / ~0.001-0.008 GPU.
+  - Memory/status (GPU 0 elastic 2 GiB pool, streaming preset after suite):
+    parameters reserved/committed `946,249,728` B (902.4 MiB); pool reserved
+    `1,026,912,256`-`1,030,328,320` B, committed/peak `1,080,467,456` B
+    (~1.01 GiB); workspace committed 80.65 MiB fresh to 84.07 MiB full suite;
+    streaming input ring 163,840 frames (0.64 MiB) + ~1.5 KiB request frame
+    cache vs cold 480,000 frames (1.92 MiB). Same weights/workspace otherwise.
+  - Caveats: GPU 0 shared with desktop and other media POC `loom-serve`
+    processes; CPU shared with other agents during timing (cold WS numbers
+    varied 3.4-4.5 s for 20 s across runs); client WebSocket frame send overhead
+    (~100 ms for 1000 chunks) appears in unserialized wall totals but not in
+    EOF-to-final; concurrency 1 (one resident row); WER set is four local
+    English clips.
+
 ## Remaining limits and follow-ups
 
-- v0 is full-context cold encode + CTC at utterance commit; no partial
-  transcripts, no cached-prefix/streaming state, no activity/timestamps/
-  diarization/word alignment. Source/control follow the continuing-input ABI
-  (explicit EOF, bounded snapshots, sample clock) so cached-prefix streaming
-  remains a later source/host optimization; do not claim it now.
+- Cold presets remain full-context encode + CTC at commit. Streaming presets
+  implement block-cached half-streaming (128-token attention blocks, 163,840
+  samples / 10.24 s): clips <= 10.24 s are single-block identical to cold;
+  longer clips encode complete blocks while audio arrives and only the
+  trailing partial block at EOF. This is an architectural limit of the
+  non-causal block attention + cross-layer conv coupling; no exact incremental
+  prefix inside a block exists, and smaller blocks degrade quality. Blockwise
+  independence causes near-tie filler/punctuation differences on >10.24 s audio
+  (WER unchanged on fixtures). No partial transcripts, no activity/timestamps/
+  diarization/word alignment. Current `loom-serve-voice` reference host retains
+  its single resident row after cancel/post-admission error until a service
+  advance; valid stream completions reuse it normally.
 - 7 supported languages only (En/Fr/De/Es/Pt/It/Ja; no Chinese/Korean etc.).
 - No decoder loop / KV cache; no language forcing or prompt conditioning.
 - Max recording length 30 s (480,000 samples); inputs <70 ms are zero-padded

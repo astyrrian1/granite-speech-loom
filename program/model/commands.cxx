@@ -679,3 +679,28 @@ void granite_encode(
       work, loom::buffer::cast<const BFloat>(logits),
       loom::buffer::cast<int>(output));
 }
+
+// --- Half-streaming finalize stage ---------------------------------------
+//
+// Tiny bookkeeping stage used when EOF arrives exactly on a block boundary
+// (or with a tail too short to add a CTC frame). It emits zero new frame
+// tokens; complete() collapses the previously cached frame ids from request
+// state and publishes the final transcript event.
+
+[[loom::command_program, loom::symbol("granite_finalize")]]
+void granite_finalize(
+    [[loom::launch]] loom::type::buffer<const unsigned char> parameters,
+    loom::type::buffer<unsigned char> work,
+    loom::type::buffer<unsigned char> requests,
+    loom::type::buffer<unsigned char> conditioning,
+    loom::type::buffer<unsigned char> streams,
+    loom::type::buffer<unsigned char> output) {
+  (void)requests;
+  (void)conditioning;
+  (void)streams;
+  auto marker_b =
+      loom::command::parameter<loom::type::shape<16384>, const BFloat>(
+          parameters, "encoder.out.bias");
+  loom::kernel::launch<granite_cmd_finalize_marker>(
+      work, loom::command::base(marker_b), loom::buffer::cast<int>(output));
+}

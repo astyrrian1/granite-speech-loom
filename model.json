@@ -4,7 +4,7 @@
   "model": {
     "id": "ibm-granite/granite-speech-5.0-470m-turboctc",
     "name": "Granite Speech 5.0 470M TurboCTC",
-    "description": "Granite Speech 5.0 470M TurboCTC multilingual speech recognition (7 languages): 80-bin log-mel + delta stacked front end, 16-layer conformer acoustic encoder with block relative-position attention, subsampling, and self-conditioned CTC, tied CTC head over 16,384 BPE tokens, greedy CTC collapse, and recognition service ABI 1.",
+    "description": "Granite Speech 5.0 470M TurboCTC multilingual speech recognition (7 languages): 80-bin log-mel + delta stacked front end, 16-layer conformer acoustic encoder with block relative-position attention, subsampling, and self-conditioned CTC, tied CTC head over 16,384 BPE tokens, greedy CTC collapse, and recognition service ABI 1; cold presets perform one full-context encode at commit and the half_streaming option/presets encode complete 128-token attention blocks (163,840 samples / 10.24 s) as audio arrives and finalize only the trailing partial block at EOF.",
     "origin": {
       "kind": "hf",
       "repository": "ibm-granite/granite-speech-5.0-470m-turboctc",
@@ -71,6 +71,9 @@
     "transcription": {
       "kind": "recognition",
       "version": 1,
+      "options": [
+        "half_streaming"
+      ],
       "interface": {
         "input": {
           "encoding": "f32",
@@ -83,7 +86,8 @@
         "input_samples": 480000,
         "encoder_frames": 375,
         "vocab_size": 16384,
-        "resident_requests": 1
+        "resident_requests": 1,
+        "streaming_block_samples": 163840
       }
     }
   },
@@ -142,6 +146,42 @@
       "memory": {
         "weights_bytes": 946249728,
         "workload": "Same BF16/F32 parameters as default; CPU task-device execution with fixed pool backing."
+      },
+      "request": {
+        "response_format": "json"
+      }
+    },
+    "streaming": {
+      "service": "transcription",
+      "variant": "bf16",
+      "programs": "source",
+      "options": {
+        "half_streaming": true
+      },
+      "execution": {
+        "pending_requests": 4
+      },
+      "memory": {
+        "weights_bytes": 946249728,
+        "workload": "Same BF16/F32 parameters as default; half-streaming continuing-input mode encodes complete 128-token attention blocks (163840 samples / 10.24 s) as audio arrives and finalizes only the trailing partial block at EOF. Request-state frame cache adds ~1.5 KiB per resident row; input window is one 163840-sample block."
+      },
+      "request": {
+        "response_format": "json"
+      }
+    },
+    "streaming_cpu": {
+      "service": "transcription",
+      "variant": "bf16",
+      "programs": "source",
+      "options": {
+        "half_streaming": true
+      },
+      "execution": {
+        "pending_requests": 4
+      },
+      "memory": {
+        "weights_bytes": 946249728,
+        "workload": "Same BF16/F32 parameters and half-streaming behavior as streaming; CPU task-device execution with fixed pool backing."
       },
       "request": {
         "response_format": "json"

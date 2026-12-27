@@ -30,7 +30,7 @@ def tool(bin_dir, name):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--loom-bin-dir", default="")
-    parser.add_argument("--device", default="amdgpu://1")
+    parser.add_argument("--device", default="amdgpu://0")
     parser.add_argument("--target", default="amdgpu:gfx11-generic")
     parser.add_argument("--benchmark", action="append", default=[])
     parser.add_argument("--batch-size", type=int, default=32)

@@ -131,3 +131,11 @@ template <int Epilogue>
 
 TEST_NT2_WRAPPER(test_linear_nt2_plain, 0)
 TEST_NT2_WRAPPER(test_linear_nt2_scaled, 3)
+
+// Token-count marker kernel used by the recognition finalize stage.
+[[loom::kernel(config_single), loom::symbol("test_finalize_marker")]]
+void test_finalize_marker(loom::type::buffer<unsigned char> work,
+                          loom::type::buffer<const BFloat> marker_weight,
+                          loom::type::buffer<int> output_words) {
+  finalize_marker_body(work, marker_weight, output_words);
+}
