@@ -241,8 +241,8 @@ are the same computation), long-clip WER golden bounds, partial input windows
 tail exercising the finalize stage, 1120-frame minimum tail), EOF completion,
 pre-admission guard rejection + recovery, sequential row reset/no cross-stream
 leakage (`short -> med -> asr -> short` with varying chunks), and mid-stream
-cancel. The kernel unit suite includes `finalize_marker_zero_tokens` (16 cases
-total per target).
+cancel. The kernel unit suite includes `finalize_marker_zero_tokens` (17 cases
+total per target: 2 frontend + 15 encoder).
 
 Speech fixtures are documented local files (git-ignored) under the workspace
 `scratch/audio/` directory:
