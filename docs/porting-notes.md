@@ -294,8 +294,11 @@ against the pinned checkpoint and the upstream `transformers`
     projection -> 16 unrolled layers -> mid-layer self-conditioning -> CTC
     argmax into bounded output packet) and `granite_finalize` marker command
     program for the streaming EOF-drain stage.
-  - `weights.loom`: identity `prepare_weight` policy (canonical checkpoint
-    tensors load directly, including F32 BatchNorm tensors).
+  - `weights.loom`: load-time `[N/16, K/16, 16, 16]` BF16 weight-packing
+    `prepare_weight` policy (reorders 2D conformer linear and tied CTC weights
+    once at load with 64-byte alignment; biases, norms, relative-position
+    embeddings, depthwise conv weights, and F32 BatchNorm tensors pass through
+    untouched).
 - `program/service/recognition/`: `prepare.cxx` (two stages, option JSON
   parsing via `json.members`, weight policy binding, geometry/output/
   feedback/event limits, mode flag in `model_state`) and `control.cxx` (ABI 1

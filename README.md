@@ -54,7 +54,7 @@ weights next to it.
 model.json                       portable model card
 model.json.lock                  asset lock (checkpoint + tokenizer hashes)
 program/model/                   model kernels and encode command program (C++)
-program/model/weights.loom       identity weight-preparation policy
+program/model/weights.loom       load-time [N/16, K/16, 16, 16] BF16 weight-packing policy
 program/service/recognition/     recognition ABI 1 prepare/control programs
 docs/porting-notes.md            numerical contract, validation record, limits
 docs/cxx-authoring-notes.md      C++ authoring/A-B and GPU-validation notes
@@ -241,8 +241,9 @@ are the same computation), long-clip WER golden bounds, partial input windows
 tail exercising the finalize stage, 1120-frame minimum tail), EOF completion,
 pre-admission guard rejection + recovery, sequential row reset/no cross-stream
 leakage (`short -> med -> asr -> short` with varying chunks), and mid-stream
-cancel. The kernel unit suite includes `finalize_marker_zero_tokens` (17 cases
-total per target: 2 frontend + 15 encoder).
+cancel. The kernel unit suite includes `finalize_marker_zero_tokens` plus packed
+linear split-K, LDS-A, boundary, and odd-row fallback cases (22 cases total per
+target: 2 frontend + 20 encoder).
 
 Speech fixtures are documented local files (git-ignored) under the workspace
 `scratch/audio/` directory:
