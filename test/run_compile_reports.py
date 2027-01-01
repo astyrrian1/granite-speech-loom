@@ -53,7 +53,6 @@ def resolve_tool(bin_dir, name):
     found = shutil.which(name)
     if found:
         candidates.append(pathlib.Path(found))
-    candidates.append(pathlib.Path.home() / "halo-loom" / ".venv" / "bin" / name)
     candidates.append(ROOT.parent.parent / ".venv" / "bin" / name)
     for cand in candidates:
         if cand.exists():
