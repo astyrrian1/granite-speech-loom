@@ -158,5 +158,32 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertEqual(offenders, [], "stale 16 MiB/MB MALL claim(s) found:\n" + "\n".join(offenders))
 
 
+    def test_agents_gate_and_no_legacy_lock(self):
+        import subprocess
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("## Mechanical Completion & Repo Hygiene Gates", agents)
+        notice_path = ROOT / "NOTICE"
+        if notice_path.is_file():
+            notice = notice_path.read_text(encoding="utf-8")
+            self.assertNotIn("hrx-loom-library (Apache", notice)
+            self.assertNotIn("loom-skills (Apache", notice)
+        legacy_lock = "/tmp/" + "halo_gpu.lock"
+        listed = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        bad_lock = []
+        for rel in listed:
+            if rel.startswith("test/test_") and "hygiene" in rel:
+                continue
+            p = ROOT / rel
+            if not p.is_file() or p.suffix in (".png", ".jpg", ".npy", ".bin", ".vmfb", ".wav", ".gguf"):
+                continue
+            if legacy_lock in p.read_text(encoding="utf-8", errors="ignore"):
+                bad_lock.append(rel)
+        self.assertEqual(bad_lock, [], f"legacy lock file references found: {bad_lock}")
+
 if __name__ == "__main__":
     unittest.main()
