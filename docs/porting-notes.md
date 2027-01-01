@@ -225,7 +225,11 @@ against the pinned checkpoint and the upstream `transformers`
   + 16-layer conformer + self-conditioned CTC + tied head argmax, unchanged)
   and stage 1 `granite_finalize` (tiny marker kernel bound to
   `encoder.out.bias`, writes token count 0; used only to drain EOF when the
-  tail adds no CTC frame). Registration compiles 2 commands / 44 kernels.
+  tail adds no CTC frame). Pre-packing registration compiled 2 commands / 44
+  serving kernels; with load-time BF16 packing enabled (`weights.loom`),
+  registration compiles 9 commands (2 serving + 7 `granite_pack_*`) and 65
+  distinct kernel definitions (51 command-launched: 44 serving + 7 packing,
+  plus 14 standalone/oracle).
 - Geometry: encoder block attention context is 128 output tokens; after 8x
   downsampling one token spans 1280 samples (8 mel frames x 160 samples), so
   one attention block is 128 tokens = 1024 mel frames = 163,840 samples
@@ -571,6 +575,9 @@ outputs of the committed `.cxx` sources plus `weights.loom`/checkpoint/
 tokenizer symlinks (the existing host binary lacks the C++ importer).
 
 - Targets/compile: `loom-serve` registration compiled 2 commands / 44 kernels
+  (pre-packing 2026-12-27 baseline; current branch with `weights.loom` packing
+  compiles 9 commands / 65 distinct kernel definitions: 51 command-launched +
+  14 standalone/oracle)
   with **0 warnings / 0 errors** on both `amdgpu:gfx11-generic` (GPU 0) and
   `x86:avx2` (task), `preparation_duration_ns` ~0.88 s CPU / ~0.60-0.9 s GPU.
   `vm:core` control programs imported cleanly via `loom-import-cxx` (same two

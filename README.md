@@ -122,7 +122,7 @@ ln -sfn /home/stella/media-hub-ws/checkpoints/huggingface/ibm-granite/granite-sp
 
 On the dev host use
 `/home/stella/workspace/venvs/hrx-serve/bin/loom-serve`. Registration compiles
-two command programs (`granite_encode`, `granite_finalize`) / 44 kernels with 0
+9 command programs (2 serving: `granite_encode`, `granite_finalize`; plus 7 load-time packing: `granite_pack_*`) / 65 distinct kernel definitions (51 command-launched: 44 serving + 7 packing, plus 14 standalone/oracle) with 0
 warnings/0 errors and is ready in ~0.6-0.9 s; the first GPU request activates
 the 946,249,728 B (902.4 MiB) parameter set (elastic
 pool; ~87-106 ms observed cold including activation). Check `/v1/status` until
@@ -340,7 +340,7 @@ Memory/status (GPU 0, elastic 2 GiB pool): parameters reserved/committed
 `946,249,728` B (902.4 MiB); pool retained reserved `1,026,088,960`–`1,030,328,320` B,
 committed and peak `1,080,467,456` B (~1.01 GiB); workspace committed ~80.6 MiB
 (fresh) to ~84.1 MiB (full suite). Registration cold prepare ~0.6–0.9 s;
-compilation event: 2 commands, 44 kernels, 0 warnings, 0 errors. Streaming mode
+compilation event: 9 commands (2 serving + 7 `granite_pack_*`), 65 distinct kernel definitions (51 command-launched: 44 serving + 7 packing, plus 14 standalone/oracle), 0 warnings, 0 errors (pre-packing baseline had 2 commands / 44 serving kernels). Streaming mode
 uses a 163,840-frame (0.64 MiB) input ring per row vs 480,000 frames (1.92 MiB)
 for cold, plus ~1.5 KiB cached frame ids in request state; weights/workspace
 allocation is otherwise unchanged. CPU fixed backing: active parameters
